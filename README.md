@@ -14,12 +14,23 @@ Includes a `--ringtone` mode that exports iPhone-ready `.m4r` clips.
 | `yt-dlp` | YouTube extraction engine |
 | `tqdm` | Progress bars |
 | **ffmpeg** (system binary) | Audio conversion & ringtone export |
+| **Deno or Node.js** (system binary) | Solves YouTube's JavaScript challenges — without it most downloads fail with HTTP 403 / "not a bot" |
 
 ### Install ffmpeg
 
 - **Windows:** Download from [ffmpeg.org](https://ffmpeg.org/download.html) and add to PATH, or via `winget install ffmpeg`
 - **macOS:** `brew install ffmpeg`
 - **Linux:** `sudo apt install ffmpeg` / `sudo dnf install ffmpeg`
+
+### Install a JavaScript runtime
+
+YouTube makes downloaders solve a JavaScript challenge. yt-dlp does this with the `yt-dlp-ejs`
+package (installed by `requirements.txt`) plus a JavaScript runtime. audio_pull uses whichever of
+**Deno**, **Node.js** or **Bun** is on your PATH, and warns at startup if none is found.
+
+- **Windows:** `winget install DenoLand.Deno` (or Node.js from [nodejs.org](https://nodejs.org))
+- **macOS:** `brew install deno`
+- **Linux:** see [deno.com](https://deno.com)
 
 ---
 
@@ -90,8 +101,12 @@ idle                                  : 0.00B [00:00, ?B/s]
   ✗  https://www.youtube.com/watch?v=... — Video unavailable
 ```
 
-- One failed track doesn't stop the rest. Failed URLs are saved to `downloads/failed_urls.txt`, so you can
-  retry just those with `python audio_pull.py --file downloads/failed_urls.txt`.
+- One failed track doesn't stop the rest. Temporary errors (YouTube's bot check, HTTP 403/429, network
+  hiccups) are retried automatically after 20s and 60s, and all workers pause briefly so YouTube calms down.
+- Videos that are gone for good (removed, private, account terminated, blocked) are shown with `–`,
+  remembered in `downloads/.yt_unavailable` and skipped on later runs. Delete that file to check them again.
+- Anything that still failed is saved to `downloads/failed_urls.txt`. Usually just rerunning the same
+  command later is enough; to retry only those, use `python audio_pull.py --file downloads/failed_urls.txt`.
 - Tracks already in `.yt_archive` are skipped before the run starts, so re-running a big playlist only
   fetches the new ones.
 - Press **Ctrl+C** to stop cleanly. Finished tracks are kept, and the next run picks up where you left off.
@@ -217,7 +232,8 @@ The `.m4r` is saved to `downloads/ringtones/` as usual.
 
 ```
 usage: audio_pull [-h] [--file FILE] [--format {m4a,mp3,opus}] [--workers N]
-                  [--cookies FILE] [--no-metadata] [--ringtone]
+                  [--cookies FILE] [--cookies-from-browser BROWSER]
+                  [--no-metadata] [--ringtone]
                   [--ringtone-only FILE] [--ringtone-all] [--start HH:MM:SS]
                   [--duration SECONDS] [--verbose]
                   [URL ...]
@@ -232,6 +248,8 @@ options:
   --workers N, -w N         Parallel downloads (default: 4)
   --cookies FILE            cookies.txt exported from your browser, if YouTube asks you to
                             confirm you're not a bot
+  --cookies-from-browser B  Use your browser's YouTube login instead, e.g. firefox
+                            (Chrome/Edge on Windows usually can't be read: export cookies.txt)
   --no-metadata             Skip embedding metadata tags into audio files
   --ringtone                Export a single .m4r ringtone (uses --start and --duration)
   --ringtone-all            Export 3 ringtones per track: [intro], [mid], [outro]
@@ -241,7 +259,8 @@ options:
   --verbose, -v             Enable debug-level logging
 ```
 
-Exit code is `0` when everything succeeded, `1` if any track failed, `130` if you pressed Ctrl+C.
+Exit code is `0` when everything that's still on YouTube downloaded, `1` if any track failed,
+`130` if you pressed Ctrl+C.
 
 If two different videos have the same title, the second is saved as `Title (2).m4a` instead of
 overwriting the first.
@@ -258,6 +277,7 @@ audio_pull/
 ├── .gitignore
 └── downloads/               ← gitignored
     ├── .yt_archive          ← tracks downloaded video IDs (prevents re-downloads)
+    ├── .yt_unavailable      ← removed/private videos, skipped on reruns
     ├── failed_urls.txt      ← only if something failed; retry with --file
     ├── Song Title Here.m4a
     ├── Another Track.m4a

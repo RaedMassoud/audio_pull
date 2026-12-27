@@ -6,7 +6,9 @@ No UI dependencies, no fixed paths — callers pass their own directories.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -52,6 +54,75 @@ class _QuietLogger:
         _ytdlp_log.debug("%s", msg)
     def error(self, msg: str) -> None:
         _ytdlp_log.debug("%s", msg)
+
+
+def _js_runtimes() -> dict:
+    """JavaScript runtimes installed on this machine that yt-dlp can use to
+    solve YouTube's player challenges. Without one (plus the yt-dlp-ejs
+    package), YouTube serves fewer formats and starts answering with
+    HTTP 403 / "confirm you're not a bot" much sooner."""
+    return {name: {} for name in ("deno", "node", "bun") if shutil.which(name)}
+
+
+def solver_problems() -> list[str]:
+    """Human-readable reasons YouTube's JS challenges can't be solved, if any."""
+    problems = []
+    if importlib.util.find_spec("yt_dlp_ejs") is None:
+        problems.append("the yt-dlp-ejs package is missing — run: pip install -r requirements.txt")
+    if not _js_runtimes():
+        problems.append("no JavaScript runtime found — install Deno ('winget install DenoLand.Deno') "
+                        "or Node.js, then restart the terminal")
+    return problems
+
+
+def _base_opts(cookies_file: Optional[Path], cookies_from_browser: Optional[str]) -> dict:
+    opts: dict = {"quiet": True, "no_warnings": True, "logger": _QuietLogger()}
+    runtimes = _js_runtimes()
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+    if cookies_file:
+        opts["cookiefile"] = str(cookies_file)
+    if cookies_from_browser:
+        opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    return opts
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_EXTRACTOR_PREFIX = re.compile(r"^\[[^\]]+\]\s*[\w-]+:\s*")
+# Boilerplate yt-dlp appends to some errors (cookie help links etc.)
+_ERROR_TAIL = re.compile(r"\s+(This helps protect|Use --cookies|See\s+https?://|If the owner of this video)", re.I)
+
+
+def short_error(exc_or_msg) -> str:
+    """One readable line: no colour codes, no "ERROR: [youtube] id:" prefix,
+    no cookie-FAQ links."""
+    msg = str(exc_or_msg).strip() or exc_or_msg.__class__.__name__
+    msg = _ANSI.sub("", msg).strip().removeprefix("ERROR:").strip()
+    msg = _EXTRACTOR_PREFIX.sub("", msg)
+    msg = _ERROR_TAIL.split(msg, maxsplit=1)[0].strip()
+    return msg.replace("\u2019", "'")
+
+
+# Temporary problems worth retrying (rate limiting, bot checks, network)
+_RETRY_HINTS = ("not a bot", "http error 403", "http error 429", "too many requests",
+                "http error 5", "timed out", "timeout", "connection", "temporarily",
+                "incompleteread", "remote end closed", "getaddrinfo", "network")
+# The video itself is gone or locked — retrying won't help
+_GONE_HINTS = ("unavailable", "removed", "terminated", "private video", "blocked",
+               "not available in your country", "copyright", "members-only",
+               "join this channel", "age-restricted", "inappropriate")
+
+
+def classify_error(msg: str) -> str:
+    """Return "cancelled", "retry" (temporary), "gone" (permanent) or "other"."""
+    low = msg.lower()
+    if low == "cancelled":
+        return "cancelled"
+    if any(h in low for h in _RETRY_HINTS):
+        return "retry"
+    if any(h in low for h in _GONE_HINTS):
+        return "gone"
+    return "other"
 
 
 # Titles YouTube gives playlist entries that can never be downloaded
@@ -124,6 +195,7 @@ def _collect_entries(ydl: yt_dlp.YoutubeDL, info: dict, jobs: list[Job], depth: 
 def expand_urls(
     urls: list[str],
     cookies_file: Optional[Path] = None,
+    cookies_from_browser: Optional[str] = None,
 ) -> tuple[list[Job], list[tuple[str, str]]]:
     """Turn video/playlist/channel URLs into one Job per track.
 
@@ -131,15 +203,11 @@ def expand_urls(
     requests), so even a 1000-track playlist expands in a few seconds.
     Returns (jobs, errors) where errors is [(url, message)]. Duplicates removed.
     """
-    opts: dict = {
+    opts = {
+        **_base_opts(cookies_file, cookies_from_browser),
         "extract_flat": "in_playlist",
         "skip_download": True,
-        "quiet": True,
-        "no_warnings": True,
-        "logger": _QuietLogger(),
     }
-    if cookies_file:
-        opts["cookiefile"] = str(cookies_file)
 
     jobs: list[Job] = []
     errors: list[tuple[str, str]] = []
@@ -152,7 +220,7 @@ def expand_urls(
             try:
                 info = ydl.extract_info(url, download=False)
             except Exception as exc:
-                errors.append((url, _clean_error(exc)))
+                errors.append((url, short_error(exc)))
                 continue
             if not info:
                 errors.append((url, "could not read this URL"))
@@ -177,23 +245,19 @@ def read_archive(archive_path: Optional[Path]) -> set[str]:
     return {line.strip() for line in lines if line.strip()}
 
 
-def _clean_error(exc: BaseException) -> str:
-    msg = str(exc).strip() or exc.__class__.__name__
-    return msg.removeprefix("ERROR: ")
-
-
 def build_ydl_opts(
     output_dir: Path,
     audio_format: str,
     embed_metadata: bool,
     archive_path: Optional[Path] = None,
     cookies_file: Optional[Path] = None,
+    cookies_from_browser: Optional[str] = None,
 ) -> dict:
     """Return yt-dlp options for audio-only extraction.
 
     `archive_path` enables duplicate-skip tracking. Pass None to disable.
-    `cookies_file` path to a Netscape-format cookies.txt — helps when YouTube
-    asks to "sign in to confirm you're not a bot".
+    `cookies_file` (a Netscape-format cookies.txt) or `cookies_from_browser`
+    (e.g. "firefox") help when YouTube asks to "confirm you're not a bot".
     """
     postprocessors: list[dict] = [
         {
@@ -209,21 +273,19 @@ def build_ydl_opts(
     # only remuxes instead of re-encoding (faster, no generation loss).
     native = {"m4a": "bestaudio[ext=m4a]/", "opus": "bestaudio[acodec=opus]/"}
     opts: dict = {
+        **_base_opts(cookies_file, cookies_from_browser),
         "format": native.get(audio_format, "") + "bestaudio/best",
         "paths": {"home": str(output_dir)},
         "outtmpl": "%(title)s.%(ext)s",
         "windowsfilenames": True,
         "postprocessors": postprocessors,
-        "quiet": True,
-        "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,           # playlists are expanded up front by expand_urls()
-        "logger": _QuietLogger(),
+        "retries": 3,
+        "fragment_retries": 3,
     }
     if archive_path:
         opts["download_archive"] = str(archive_path)
-    if cookies_file:
-        opts["cookiefile"] = str(cookies_file)
     return opts
 
 
@@ -247,7 +309,8 @@ def download_one(
     folder, so parallel downloads never share temp files. The finished file is
     moved into the output folder under a unique name ("Title (2).m4a" when two
     different videos share a title).
-    Never raises: every failure is returned as (url, False, message, None).
+    Never raises: every failure is returned as (url, False, short_error, None);
+    pass that message to classify_error() to decide whether to retry.
     """
     captured: list[Path] = []
     output_dir = Path(ydl_opts["paths"]["home"])
@@ -289,10 +352,14 @@ def download_one(
             files = [f for f in work_dir.glob("*") if f.is_file() and f.suffix != ".part"]
             produced = files[0] if len(files) == 1 else None
         if produced is None:
-            return url, False, f"{title} — finished but no output file was found", None
+            return url, False, "finished but no output file was found", None
         return url, True, title, _move_unique(produced, output_dir)
+    except yt_dlp.utils.DownloadCancelled:
+        return url, False, "cancelled", None
     except Exception as exc:
-        return url, False, f"{url} — {_clean_error(exc)}", None
+        if cancel is not None and cancel.is_set():
+            return url, False, "cancelled", None
+        return url, False, short_error(exc), None
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
