@@ -3,7 +3,7 @@
 audio_pull — Bulk YouTube audio downloader with optional iPhone ringtone export.
 
 Requires:
-    pip install yt-dlp tqdm pathvalidate
+    pip install -r requirements.txt
     ffmpeg binary on PATH (https://ffmpeg.org/download.html)
 
 Usage:
@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import queue
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Optional
 
@@ -28,8 +31,12 @@ from core import (
     RINGTONE_ALL_SEGMENTS,
     RINGTONE_MAX_SECONDS,
     audio_duration,
+    Job,
     build_ydl_opts,
     download_one,
+    expand_urls,
+    read_archive,
+    remove_parts_dir,
     timestamp_to_seconds,
     to_ringtone,
 )
@@ -42,6 +49,7 @@ SCRIPT_DIR    = Path(__file__).parent
 DOWNLOADS_DIR = SCRIPT_DIR / "downloads"
 RINGTONES_DIR = DOWNLOADS_DIR / "ringtones"
 ARCHIVE_FILE  = DOWNLOADS_DIR / ".yt_archive"  # tracks downloaded video IDs
+FAILED_FILE   = DOWNLOADS_DIR / "failed_urls.txt"  # retry with --file
 
 # ──────────────────────────────────────────────────────────────
 # Logging
@@ -62,26 +70,133 @@ def setup_logging(verbose: bool = False) -> None:
 # Batch orchestration (CLI-specific — uses tqdm progress bars)
 # ──────────────────────────────────────────────────────────────
 
+TITLE_WIDTH = 38
+
+
+def _fit(text: str, width: int = TITLE_WIDTH) -> str:
+    """Pad/truncate a title so the worker bars line up."""
+    text = " ".join(text.split())
+    return text[: width - 1] + "…" if len(text) > width else text.ljust(width)
+
+
 def run_downloads(
-    urls: list[str],
+    jobs: list[Job],
     audio_format: str,
     workers: int,
     embed_metadata: bool,
-) -> list[tuple[str, bool, str, Optional[Path]]]:
-    """Download all URLs concurrently, streaming progress via tqdm."""
-    ydl_opts = build_ydl_opts(DOWNLOADS_DIR, audio_format, embed_metadata, ARCHIVE_FILE)
+    cookies_file: Optional[Path] = None,
+) -> tuple[list[tuple[str, bool, str, Optional[Path]]], bool]:
+    """Download all jobs concurrently with live progress.
+
+    Shows one overall bar (tracks done / total) plus one bar per worker with
+    the current track's bytes, speed and ETA. Returns (results, cancelled).
+    Ctrl+C stops cleanly: in-flight downloads abort, queued ones are dropped.
+    """
+    ydl_opts = build_ydl_opts(DOWNLOADS_DIR, audio_format, embed_metadata, ARCHIVE_FILE, cookies_file)
     results: list[tuple[str, bool, str, Optional[Path]]] = []
+    workers = max(1, min(workers, len(jobs)))
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(download_one, url, ydl_opts): url for url in urls}
-        with tqdm(total=len(urls), desc="Downloading", unit="track", leave=True) as pbar:
-            for future in as_completed(futures):
-                url, ok, msg, path = future.result()
-                results.append((url, ok, msg, path))
-                tqdm.write(f"  {'✓' if ok else '✗'}  {msg}")
-                pbar.update(1)
+    cancel = threading.Event()
+    lock = threading.Lock()  # guards all tqdm updates from worker threads
+    free_slots: queue.SimpleQueue[int] = queue.SimpleQueue()
+    for i in range(workers):
+        free_slots.put(i)
 
-    return results
+    overall = tqdm(total=len(jobs), desc=_fit("Overall"), unit="track",
+                   position=0, dynamic_ncols=True)
+    slot_bars = [
+        tqdm(total=None, desc=_fit("idle"), unit="B", unit_scale=True, unit_divisor=1024,
+             position=i + 1, leave=False, dynamic_ncols=True)
+        for i in range(workers)
+    ]
+
+    def task(job: Job) -> tuple[str, bool, str, Optional[Path]]:
+        if cancel.is_set():
+            return job.url, False, f"{job.url} — cancelled", None
+        slot = free_slots.get()
+        bar = slot_bars[slot]
+        title = {"v": job.title if job.title != job.url else ""}
+
+        with lock:
+            bar.reset()
+            bar.total = None
+            bar.set_description_str(_fit(title["v"] or "starting…"))
+
+        def on_progress(kind: str, d: dict) -> None:
+            with lock:
+                if not title["v"]:
+                    title["v"] = (d.get("info_dict") or {}).get("title") or ""
+                if kind == "convert":
+                    bar.set_description_str(_fit("converting: " + (title["v"] or job.url)))
+                    bar.refresh()
+                    return
+                if d.get("status") != "downloading":
+                    return
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                if total and bar.total != int(total):
+                    bar.total = int(total)
+                done = int(d.get("downloaded_bytes") or 0)
+                bar.set_description_str(_fit(title["v"] or job.url), refresh=False)
+                if done >= bar.n:
+                    bar.update(done - bar.n)
+                else:
+                    bar.n = done
+                    bar.refresh()
+
+        try:
+            url, ok, msg, path = download_one(job.url, ydl_opts, on_progress, cancel)
+            if ok and path is None and job.title != job.url:
+                msg = f"{job.title} (already downloaded)"
+            return url, ok, msg, path
+        finally:
+            with lock:
+                bar.reset()
+                bar.total = None
+                bar.set_description_str(_fit("idle"))
+            free_slots.put(slot)
+
+    counts = {"ok": 0, "failed": 0}
+
+    def record(future) -> None:
+        url, ok, msg, path = future.result()
+        results.append((url, ok, msg, path))
+        counts["ok" if ok else "failed"] += 1
+        with lock:
+            tqdm.write(f"  {'✓' if ok else '✗'}  {msg}")
+            overall.set_postfix(ok=counts["ok"], failed=counts["failed"], refresh=False)
+            overall.update(1)
+
+    cancelled = False
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending = {pool.submit(task, job) for job in jobs}
+    try:
+        while pending:
+            # short timeout keeps Ctrl+C responsive on Windows
+            done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            for future in done:
+                record(future)
+    except KeyboardInterrupt:
+        cancelled = True
+        cancel.set()
+        with lock:
+            tqdm.write("  Stopping — finishing the current step of active downloads "
+                       "(Ctrl+C again to quit immediately) …")
+        try:
+            pool.shutdown(wait=True, cancel_futures=True)
+        except KeyboardInterrupt:
+            os._exit(130)  # second Ctrl+C: don't wait for worker threads
+        # Count downloads that finished (or aborted) while we were shutting down
+        for future in pending:
+            if future.done() and not future.cancelled():
+                record(future)
+    finally:
+        pool.shutdown(wait=True)
+        for bar in slot_bars:
+            bar.close()
+        overall.close()
+        remove_parts_dir(DOWNLOADS_DIR)
+
+    return results, cancelled
 
 
 def run_ringtone_pass(
@@ -135,6 +250,21 @@ def run_ringtone_pass(
 # CLI
 # ──────────────────────────────────────────────────────────────
 
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
+def _timestamp(value: str) -> str:
+    try:
+        timestamp_to_seconds(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a time like 00:01:30, 1:30 or 90")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="audio_pull",
@@ -173,13 +303,14 @@ examples:
     parser.add_argument("urls", nargs="*", metavar="URL", help="One or more YouTube URLs (videos or playlists)")
     parser.add_argument("--file", "-f", metavar="FILE", help="Text file with one URL per line (lines starting with # are ignored)")
     parser.add_argument("--format", default="m4a", choices=["m4a", "mp3", "opus"], help="Output audio format (default: m4a — YouTube's native codec, no quality loss)")
-    parser.add_argument("--workers", "-w", type=int, default=3, metavar="N", help="Max concurrent downloads (default: 3)")
+    parser.add_argument("--workers", "-w", type=_positive_int, default=4, metavar="N", help="Parallel downloads — playlist tracks are spread across workers (default: 4)")
+    parser.add_argument("--cookies", metavar="FILE", help="Netscape-format cookies.txt (exported from your browser) — use if YouTube asks to confirm you're not a bot")
     parser.add_argument("--no-metadata", action="store_true", help="Skip embedding title/artist/uploader metadata tags into the audio file")
     parser.add_argument("--ringtone", action="store_true", help="Export trimmed .m4r iPhone ringtone files to downloads/ringtones/")
     parser.add_argument("--ringtone-only", metavar="FILE", help="Convert an already-downloaded file to a ringtone without re-downloading. Accepts a filename (looked up in downloads/) or a full path.")
     parser.add_argument("--ringtone-all", action="store_true", help="Generate 3 ringtones per track: intro (0:00), mid (0:45), outro (1:30).")
-    parser.add_argument("--start", default="00:00:00", metavar="HH:MM:SS", help="Start time for the ringtone clip (default: 00:00:00)")
-    parser.add_argument("--duration", type=int, default=30, metavar="SECONDS", help="Ringtone clip length in seconds, max 40 (default: 30)")
+    parser.add_argument("--start", type=_timestamp, default="00:00:00", metavar="HH:MM:SS", help="Start time for the ringtone clip (default: 00:00:00)")
+    parser.add_argument("--duration", type=_positive_int, default=30, metavar="SECONDS", help="Ringtone clip length in seconds, max 40 (default: 30)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug-level logging")
     return parser
 
@@ -192,8 +323,9 @@ def _collect_urls(args: argparse.Namespace) -> list[str]:
         if not fp.exists():
             logger.error("URL file not found: %s", args.file)
             sys.exit(1)
-        lines = fp.read_text(encoding="utf-8").splitlines()
-        urls += [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+        # utf-8-sig: Notepad may save a BOM that would corrupt the first URL
+        lines = fp.read_text(encoding="utf-8-sig").splitlines()
+        urls += [s for s in (line.strip() for line in lines) if s and not s.startswith("#")]
     return urls
 
 
@@ -202,6 +334,11 @@ def _collect_urls(args: argparse.Namespace) -> list[str]:
 # ──────────────────────────────────────────────────────────────
 
 def main() -> None:
+    # Never crash on a title the console encoding can't show (e.g. piped output)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     parser = _build_parser()
     args = parser.parse_args()
     setup_logging(args.verbose)
@@ -262,30 +399,71 @@ def main() -> None:
         )
         args.duration = RINGTONE_MAX_SECONDS
 
+    cookies = Path(args.cookies) if args.cookies else None
+    if cookies and not cookies.exists():
+        logger.error("Cookies file not found: %s", cookies)
+        sys.exit(1)
+
     DOWNLOADS_DIR.mkdir(exist_ok=True)
     ARCHIVE_FILE.touch()  # create if missing; yt-dlp appends to it on each run
 
-    logger.info(
-        "Starting: %d URL(s)  format=%s  workers=%d  metadata=%s",
-        len(urls), args.format, args.workers, not args.no_metadata,
-    )
+    logger.info("Reading %d URL(s) — playlists are expanded into individual tracks …", len(urls))
+    jobs, expand_errors = expand_urls(urls, cookies)
+    for url, err in expand_errors:
+        logger.error("  Could not read %s — %s", url, err)
 
-    results = run_downloads(
-        urls=urls,
+    archived = read_archive(ARCHIVE_FILE)
+    unavailable = [j for j in jobs if j.unavailable]
+    already = [j for j in jobs if not j.unavailable and j.archive_id in archived]
+    todo = [j for j in jobs if not j.unavailable and j.archive_id not in archived]
+
+    logger.info(
+        "Found %d track(s): %d already downloaded, %d private/deleted, %d to download  "
+        "(format=%s  workers=%d  metadata=%s)",
+        len(jobs), len(already), len(unavailable), len(todo),
+        args.format, args.workers, not args.no_metadata,
+    )
+    if not todo:
+        logger.info("Nothing to download.")
+        if already and (args.ringtone or args.ringtone_all):
+            logger.info("For ringtones from files you already have, use --ringtone-only \"Song Title.m4a\".")
+        sys.exit(1 if expand_errors else 0)
+
+    results, cancelled = run_downloads(
+        jobs=todo,
         audio_format=args.format,
         workers=args.workers,
         embed_metadata=not args.no_metadata,
+        cookies_file=cookies,
     )
 
     succeeded = [r for r in results if r[1]]
     failed    = [r for r in results if not r[1]]
-    logger.info("Done: %d succeeded, %d failed", len(succeeded), len(failed))
+    not_started = len(todo) - len(results)
+    logger.info(
+        "%s: %d succeeded, %d failed%s",
+        "Cancelled" if cancelled else "Done",
+        len(succeeded), len(failed),
+        f", {not_started} not started" if not_started else "",
+    )
 
     for _, _, msg, _ in failed:
         logger.error("  FAILED: %s", msg)
 
+    if failed:
+        FAILED_FILE.write_text("\n".join(url for url, *_ in failed) + "\n", encoding="utf-8")
+        logger.info("Failed URLs saved → %s  (retry: python audio_pull.py --file \"%s\")",
+                    FAILED_FILE, FAILED_FILE)
+    elif not cancelled and FAILED_FILE.exists():
+        FAILED_FILE.unlink()  # stale list from a previous run
+
     if args.ringtone or args.ringtone_all:
         run_ringtone_pass(succeeded, args.start, args.duration, all_segments=args.ringtone_all)
+
+    if cancelled:
+        sys.exit(130)
+    if failed or expand_errors:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,20 @@
 """
 core.py — Shared download and ringtone logic.
-Imported by audio_pull.py (CLI) and app.py (Gradio web UI).
+Imported by audio_pull.py (CLI).
 No UI dependencies, no fixed paths — callers pass their own directories.
 """
 
 from __future__ import annotations
 
+import logging
+import shutil
 import subprocess
+import threading
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 
@@ -32,6 +38,150 @@ RINGTONE_ALL_SEGMENTS: list[tuple[str, str]] = [
 # yt-dlp helpers
 # ──────────────────────────────────────────────────────────────
 
+_ytdlp_log = logging.getLogger("audio_pull.yt_dlp")
+
+
+class _QuietLogger:
+    """Keep yt-dlp's console output from scrambling the progress bars.
+    Its warnings/errors go to the debug log (visible with --verbose); errors
+    still surface normally because yt-dlp raises them as exceptions."""
+
+    def debug(self, msg: str) -> None: ...
+    def info(self, msg: str) -> None: ...
+    def warning(self, msg: str) -> None:
+        _ytdlp_log.debug("%s", msg)
+    def error(self, msg: str) -> None:
+        _ytdlp_log.debug("%s", msg)
+
+
+# Titles YouTube gives playlist entries that can never be downloaded
+_UNAVAILABLE_TITLES = {"[Private video]", "[Deleted video]"}
+
+
+@dataclass
+class Job:
+    """One track to download."""
+    url: str
+    title: str
+    archive_id: Optional[str] = None  # e.g. "youtube dQw4w9WgXcQ", matches .yt_archive lines
+    unavailable: bool = False          # private/deleted playlist entry
+
+
+def _single_video_id(url: str) -> Optional[str]:
+    """Return the video ID for a plain video link, or None if the URL may be a
+    playlist/channel (or anything else) that needs expanding."""
+    p = urlparse(url if "://" in url else "https://" + url)
+    host = p.netloc.lower().removeprefix("www.").removeprefix("m.").removeprefix("music.")
+    query = parse_qs(p.query)
+    if "list" in query:
+        return None
+    if host == "youtu.be":
+        vid = p.path.strip("/").split("/")[0]
+    elif host == "youtube.com" and p.path == "/watch":
+        vid = (query.get("v") or [""])[0]
+    elif host == "youtube.com" and p.path.startswith("/shorts/"):
+        vid = p.path.removeprefix("/shorts/").split("/")[0]
+    else:
+        return None
+    return vid if len(vid) == 11 else None
+
+
+def _archive_id(ydl: yt_dlp.YoutubeDL, info: dict) -> Optional[str]:
+    try:
+        return ydl._make_archive_id(info)
+    except Exception:
+        return None
+
+
+def _collect_entries(ydl: yt_dlp.YoutubeDL, info: dict, jobs: list[Job], depth: int) -> None:
+    """Flatten a (possibly nested) playlist info dict into Jobs."""
+    if "entries" not in info:
+        url = info.get("webpage_url") or info.get("url")
+        if url:
+            jobs.append(Job(url, info.get("title") or url, _archive_id(ydl, info)))
+        return
+
+    for entry in info.get("entries") or []:
+        if not entry:
+            continue
+        # Channel pages list their tabs/playlists as nested playlists — descend.
+        nested = entry.get("_type") == "playlist" or entry.get("ie_key") == "YoutubeTab"
+        if nested and depth < 2:
+            try:
+                sub = ydl.extract_info(entry["url"], download=False)
+            except Exception:
+                continue
+            if sub:
+                _collect_entries(ydl, sub, jobs, depth + 1)
+            continue
+        url = entry.get("url") or entry.get("webpage_url")
+        if url:
+            title = entry.get("title") or url
+            unavailable = title in _UNAVAILABLE_TITLES or entry.get("availability") == "private"
+            jobs.append(Job(url, title, _archive_id(ydl, entry), unavailable))
+
+
+def expand_urls(
+    urls: list[str],
+    cookies_file: Optional[Path] = None,
+) -> tuple[list[Job], list[tuple[str, str]]]:
+    """Turn video/playlist/channel URLs into one Job per track.
+
+    Playlists are read in "flat" mode (titles + IDs only, no per-video
+    requests), so even a 1000-track playlist expands in a few seconds.
+    Returns (jobs, errors) where errors is [(url, message)]. Duplicates removed.
+    """
+    opts: dict = {
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "quiet": True,
+        "no_warnings": True,
+        "logger": _QuietLogger(),
+    }
+    if cookies_file:
+        opts["cookiefile"] = str(cookies_file)
+
+    jobs: list[Job] = []
+    errors: list[tuple[str, str]] = []
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        for url in urls:
+            vid = _single_video_id(url)
+            if vid:
+                jobs.append(Job(url, url, f"youtube {vid}"))
+                continue
+            try:
+                info = ydl.extract_info(url, download=False)
+            except Exception as exc:
+                errors.append((url, _clean_error(exc)))
+                continue
+            if not info:
+                errors.append((url, "could not read this URL"))
+                continue
+            _collect_entries(ydl, info, jobs, depth=0)
+
+    seen: set[str] = set()
+    unique: list[Job] = []
+    for job in jobs:
+        key = job.archive_id or job.url
+        if key not in seen:
+            seen.add(key)
+            unique.append(job)
+    return unique, errors
+
+
+def read_archive(archive_path: Optional[Path]) -> set[str]:
+    """Return the set of archive IDs already recorded as downloaded."""
+    if not archive_path or not archive_path.exists():
+        return set()
+    lines = archive_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    return {line.strip() for line in lines if line.strip()}
+
+
+def _clean_error(exc: BaseException) -> str:
+    msg = str(exc).strip() or exc.__class__.__name__
+    return msg.removeprefix("ERROR: ")
+
+
 def build_ydl_opts(
     output_dir: Path,
     audio_format: str,
@@ -42,8 +192,8 @@ def build_ydl_opts(
     """Return yt-dlp options for audio-only extraction.
 
     `archive_path` enables duplicate-skip tracking. Pass None to disable.
-    `cookies_file` path to a Netscape-format cookies.txt — required when
-    running on cloud servers where YouTube blocks datacenter IPs.
+    `cookies_file` path to a Netscape-format cookies.txt — helps when YouTube
+    asks to "sign in to confirm you're not a bot".
     """
     postprocessors: list[dict] = [
         {
@@ -55,14 +205,20 @@ def build_ydl_opts(
     if embed_metadata:
         postprocessors.append({"key": "FFmpegMetadata", "add_metadata": True})
 
+    # Prefer a source stream already in the target codec, so FFmpegExtractAudio
+    # only remuxes instead of re-encoding (faster, no generation loss).
+    native = {"m4a": "bestaudio[ext=m4a]/", "opus": "bestaudio[acodec=opus]/"}
     opts: dict = {
-        "format": "bestaudio/best",
-        "outtmpl": str(output_dir / "%(title)s.%(ext)s"),
+        "format": native.get(audio_format, "") + "bestaudio/best",
+        "paths": {"home": str(output_dir)},
+        "outtmpl": "%(title)s.%(ext)s",
         "windowsfilenames": True,
         "postprocessors": postprocessors,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
+        "noplaylist": True,           # playlists are expanded up front by expand_urls()
+        "logger": _QuietLogger(),
     }
     if archive_path:
         opts["download_archive"] = str(archive_path)
@@ -71,34 +227,98 @@ def build_ydl_opts(
     return opts
 
 
+# progress(kind, data): kind is "download" (yt-dlp progress dict) or "convert"
+ProgressCallback = Callable[[str, dict], None]
+
+
 def download_one(
     url: str,
     ydl_opts: dict,
+    progress: Optional[ProgressCallback] = None,
+    cancel: Optional[threading.Event] = None,
 ) -> tuple[str, bool, str, Optional[Path]]:
     """Download audio for one URL.
 
     Returns (url, success, title_or_error_message, output_path).
-    Thread-safe: each call constructs its own YoutubeDL instance.
+    `progress` receives live byte counts while downloading; setting `cancel`
+    aborts the download at the next progress tick.
+
+    Thread-safe: each call uses its own YoutubeDL instance and its own scratch
+    folder, so parallel downloads never share temp files. The finished file is
+    moved into the output folder under a unique name ("Title (2).m4a" when two
+    different videos share a title).
+    Never raises: every failure is returned as (url, False, message, None).
     """
     captured: list[Path] = []
+    output_dir = Path(ydl_opts["paths"]["home"])
+    work_dir = output_dir / ".parts" / uuid.uuid4().hex
+
+    def dl_hook(d: dict) -> None:
+        if cancel is not None and cancel.is_set():
+            raise yt_dlp.utils.DownloadCancelled("cancelled")
+        if progress:
+            progress("download", d)
 
     def pp_hook(d: dict) -> None:
-        if d.get("status") == "finished":
+        status = d.get("status")
+        if status == "started" and progress:
+            progress("convert", d)
+        elif status == "finished":
             fp = d["info_dict"].get("filepath")
             if fp:
                 captured.append(Path(fp))
 
-    opts = {**ydl_opts, "postprocessor_hooks": [pp_hook]}
+    opts = {
+        **ydl_opts,
+        "paths": {**ydl_opts["paths"], "home": str(work_dir)},
+        "progress_hooks": [dl_hook],
+        "postprocessor_hooks": [pp_hook],
+    }
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            title = (info or {}).get("title", url)
-            # captured[-1] is the path after FFmpegExtractAudio changes the extension
-            output = captured[-1] if captured else None
-            return url, True, title, output
-    except yt_dlp.utils.DownloadError as exc:
-        return url, False, str(exc), None
+        if info is None:
+            # yt-dlp returns None when the ID is already in the download archive
+            return url, True, f"{url} (already downloaded)", None
+        title = info.get("title", url)
+
+        # captured[-1] is the path after the last post-processor ran
+        produced = captured[-1] if captured and captured[-1].exists() else None
+        if produced is None:
+            files = [f for f in work_dir.glob("*") if f.is_file() and f.suffix != ".part"]
+            produced = files[0] if len(files) == 1 else None
+        if produced is None:
+            return url, False, f"{title} — finished but no output file was found", None
+        return url, True, title, _move_unique(produced, output_dir)
+    except Exception as exc:
+        return url, False, f"{url} — {_clean_error(exc)}", None
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def remove_parts_dir(output_dir: Path) -> None:
+    """Delete the scratch folder download_one() uses, if it's empty.
+    Call once after all downloads have finished."""
+    try:
+        (output_dir / ".parts").rmdir()
+    except OSError:
+        pass
+
+
+_move_lock = threading.Lock()
+
+
+def _move_unique(src: Path, dest_dir: Path) -> Path:
+    """Move `src` into `dest_dir`, adding " (2)", " (3)" … if the name is taken."""
+    with _move_lock:  # stop two workers from claiming the same free name
+        dest = dest_dir / src.name
+        n = 2
+        while dest.exists():
+            dest = dest_dir / f"{src.stem} ({n}){src.suffix}"
+            n += 1
+        shutil.move(str(src), str(dest))
+    return dest
 
 
 # ──────────────────────────────────────────────────────────────
@@ -127,13 +347,15 @@ def audio_duration(source: Path) -> float:
 
 
 def timestamp_to_seconds(ts: str) -> float:
-    """Convert HH:MM:SS, MM:SS, or bare seconds string to a float."""
-    parts = [float(p) for p in ts.split(":")]
-    if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    if len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    return parts[0]
+    """Convert HH:MM:SS, MM:SS, or bare seconds string to a float.
+    Raises ValueError for anything else."""
+    parts = [float(p) for p in ts.strip().split(":")]
+    if not 1 <= len(parts) <= 3 or any(p < 0 for p in parts):
+        raise ValueError(f"invalid timestamp: {ts!r}")
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
 
 
 def to_ringtone(

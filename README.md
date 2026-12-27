@@ -13,7 +13,6 @@ Includes a `--ringtone` mode that exports iPhone-ready `.m4r` clips.
 | Python 3.10+ | Runtime |
 | `yt-dlp` | YouTube extraction engine |
 | `tqdm` | Progress bars |
-| `pathvalidate` | Cross-platform filename sanitization |
 | **ffmpeg** (system binary) | Audio conversion & ringtone export |
 
 ### Install ffmpeg
@@ -78,6 +77,26 @@ python audio_pull.py --file urls.txt
 python audio_pull.py "https://www.youtube.com/playlist?list=PLXXXXXXXXXX"
 ```
 
+The playlist is read first (titles only, a few seconds even for 1000+ tracks), then every track is
+spread across the workers. You get live progress the whole time:
+
+```
+Overall                               :  23%|██▎       | 42/182 [03:10<10:35, ok=41, failed=1]
+Song One (Official Video)             :  61%|██████    | 2.30M/3.76M [00:02<00:01, 1.1MB/s]
+converting: Song Two                  : 100%|██████████| 3.44M/3.44M [00:03<00:00, 990kB/s]
+Song Three                            :  12%|█▏        | 410k/3.50M [00:00<00:04, 700kB/s]
+idle                                  : 0.00B [00:00, ?B/s]
+  ✓  Song Zero
+  ✗  https://www.youtube.com/watch?v=... — Video unavailable
+```
+
+- One failed track doesn't stop the rest. Failed URLs are saved to `downloads/failed_urls.txt`, so you can
+  retry just those with `python audio_pull.py --file downloads/failed_urls.txt`.
+- Tracks already in `.yt_archive` are skipped before the run starts, so re-running a big playlist only
+  fetches the new ones.
+- Press **Ctrl+C** to stop cleanly. Finished tracks are kept, and the next run picks up where you left off.
+- Channel URLs (`https://www.youtube.com/@name/videos`) work the same way.
+
 ### Choose audio format
 
 ```bash
@@ -94,8 +113,11 @@ python audio_pull.py --format m4a https://youtu.be/XXX
 ### Speed up with more parallel workers
 
 ```bash
-python audio_pull.py --workers 5 --file urls.txt
+python audio_pull.py --workers 8 "https://www.youtube.com/playlist?list=PLXXXXXXXXXX"
 ```
+
+The default is 4. Around 4–8 is the sweet spot: much higher and YouTube may start throttling or
+asking for a bot check.
 
 ---
 
@@ -195,18 +217,21 @@ The `.m4r` is saved to `downloads/ringtones/` as usual.
 
 ```
 usage: audio_pull [-h] [--file FILE] [--format {m4a,mp3,opus}] [--workers N]
-                  [--no-metadata] [--ringtone] [--start HH:MM:SS]
+                  [--cookies FILE] [--no-metadata] [--ringtone]
+                  [--ringtone-only FILE] [--ringtone-all] [--start HH:MM:SS]
                   [--duration SECONDS] [--verbose]
                   [URL ...]
 
 positional arguments:
-  URL                       One or more YouTube URLs (videos or playlists)
+  URL                       One or more YouTube URLs (videos, playlists or channels)
 
 options:
   -h, --help                Show this help message and exit
   --file FILE, -f FILE      Text file with one URL per line
   --format {m4a,mp3,opus}   Output audio format (default: m4a)
-  --workers N, -w N         Max concurrent downloads (default: 3)
+  --workers N, -w N         Parallel downloads (default: 4)
+  --cookies FILE            cookies.txt exported from your browser, if YouTube asks you to
+                            confirm you're not a bot
   --no-metadata             Skip embedding metadata tags into audio files
   --ringtone                Export a single .m4r ringtone (uses --start and --duration)
   --ringtone-all            Export 3 ringtones per track: [intro], [mid], [outro]
@@ -215,6 +240,11 @@ options:
   --duration SECONDS        Ringtone clip length in seconds, max 40 (default: 30)
   --verbose, -v             Enable debug-level logging
 ```
+
+Exit code is `0` when everything succeeded, `1` if any track failed, `130` if you pressed Ctrl+C.
+
+If two different videos have the same title, the second is saved as `Title (2).m4a` instead of
+overwriting the first.
 
 ---
 
@@ -228,6 +258,7 @@ audio_pull/
 ├── .gitignore
 └── downloads/               ← gitignored
     ├── .yt_archive          ← tracks downloaded video IDs (prevents re-downloads)
+    ├── failed_urls.txt      ← only if something failed; retry with --file
     ├── Song Title Here.m4a
     ├── Another Track.m4a
     └── ringtones/           ← only created when --ringtone is used
